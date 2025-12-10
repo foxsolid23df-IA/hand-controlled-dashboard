@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>Dashboard 3D Controlado con Manos</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #1a1a1a; font-family: sans-serif; }
+        #video-container {
+    position: absolute;
+    bottom: 20px; /* Lo bajamos para que no estorbe arriba */
+    right: 20px;  /* A la derecha */
+    width: 320px; /* Hacemos la ventana de la cámara MÁS GRANDE */
+    height: 240px;
+    z-index: 2;
+    border: 4px solid #00ffcc; /* Borde más grueso para que se vea "tech" */
+    border-radius: 15px;
+    overflow: hidden;
+    opacity: 1; /* Quita la transparencia para que se te vea bien la mano */
+    box-shadow: 0 0 20px rgba(0, 255, 204, 0.5); /* Un poco de brillo neon */
+}
+        video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: #00ffcc; font-size: 24px; pointer-events: none;
+        }
+    </style>
+    <!-- Importar Three.js y MediaPipe -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="loading">Cargando IA de manos y Escena 3D...</div>
+    
+    <!-- Video de la webcam (pequeño para referencia) -->
+    <div id="video-container">
+        <video id="input_video"></video>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+
+        // --- 1. CONFIGURACIÓN DE THREE.JS ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x111111);
+        
+        // Niebla para profundidad
+        scene.fog = new THREE.FogExp2(0x111111, 0.002);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 5;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // Iluminación
+        const ambientLight = new THREE.AmbientLight(0x404040, 2); 
+        scene.add(ambientLight);
+        const directionalLight = new THREE.DirectionalLight(0xffffff, 2);
+        directionalLight.position.set(1, 1, 5);
+        scene.add(directionalLight);
+
+        // --- 2. CREACIÓN DEL DASHBOARD (OBJETOS) ---
+        const widgets = []; // Array para guardar los objetos interactivos
+
+        function createWidget(x, y, color, title, type = 'box') {
+            let geometry;
+            if (type === 'box') geometry = new THREE.BoxGeometry(1.5, 1, 0.1);
+            else geometry = new THREE.CylinderGeometry(0.5, 0.5, 1, 32);
+
+            // Material básico con color
+            const material = new THREE.MeshStandardMaterial({ 
+                color: color, 
+                roughness: 0.3,
+                metalness: 0.8 
+            });
+            
+            const mesh = new THREE.Mesh(geometry, material);
+            mesh.position.set(x, y, 0);
+            
+            // Datos personalizados para la lógica
+            mesh.userData = { 
+                isDraggable: true, 
+                originalColor: color,
+                velocity: new THREE.Vector3() 
+            };
+
+            scene.add(mesh);
+            widgets.push(mesh);
+            return mesh;
+        }
+
+        // Crear algunos widgets de ejemplo
+        createWidget(-2, 1, 0xff0055, "Ventas");
+        createWidget(0, 1, 0x00ccff, "Usuarios");
+        createWidget(2, 1, 0xccff00, "Tráfico");
+        createWidget(-1, -0.5, 0xaa00ff, "Servidor", 'cylinder');
+        createWidget(1, -0.5, 0xffaa00, "Base Datos", 'cylinder');
+
+        // Cursor 3D (representa tu dedo índice)
+        const cursorGeo = new THREE.SphereGeometry(0.08, 16, 16);
+        const cursorMat = new THREE.MeshBasicMaterial({ color: 0xffffff, opacity: 0.8, transparent: true });
+        const cursor = new THREE.Mesh(cursorGeo, cursorMat);
+        scene.add(cursor);
+
+        // --- 3. LÓGICA DE INTERACCIÓN (RAYCASTER) ---
+        const raycaster = new THREE.Raycaster();
+        let selectedObject = null;
+        let isPinching = false;
+        
+        // Variables suavizado de movimiento
+        const smoothedHandPos = new THREE.Vector2();
+
+        function updateInteraction(normalizedX, normalizedY, pinching) {
+            // 1. Mover el cursor visual
+            // Mapeamos de 0..1 (MediaPipe) a coordenadas de mundo aproximadas
+            // Nota: Invertimos X e Y para coincidir con la pantalla
+            const screenX = (1 - normalizedX) * 2 - 1; 
+            const screenY = (1 - normalizedY) * 2 - 1; 
+
+            // Interpolación para movimiento suave
+            smoothedHandPos.x += (screenX - smoothedHandPos.x) * 0.2;
+            smoothedHandPos.y += (screenY - smoothedHandPos.y) * 0.2;
+
+            // Proyectar posición del mouse/dedo al espacio 3D (en Z=0 o cerca)
+            const vector = new THREE.Vector3(smoothedHandPos.x, smoothedHandPos.y, 0.5);
+            vector.unproject(camera);
+            const dir = vector.sub(camera.position).normalize();
+            const distance = -camera.position.z / dir.z; // Intersección con plano Z=0
+            const pos = camera.position.clone().add(dir.multiplyScalar(distance));
+            
+            cursor.position.copy(pos);
+
+            // 2. Raycasting para detectar objetos
+            raycaster.setFromCamera(new THREE.Vector2(smoothedHandPos.x, smoothedHandPos.y), camera);
+            const intersects = raycaster.intersectObjects(widgets);
+
+            // Resetear colores
+            widgets.forEach(w => {
+                if(w !== selectedObject) w.material.emissive.setHex(0x000000);
+            });
+
+            if (intersects.length > 0) {
+                const object = intersects[0].object;
+                object.material.emissive.setHex(0x333333); // Highlight
+
+                // Lógica de "Agarrar" (Pinch)
+                if (pinching && !selectedObject) {
+                    selectedObject = object;
+                    cursor.material.color.setHex(0x00ff00); // Cursor verde
+                }
+            }
+
+            // 3. Mover objeto seleccionado
+            if (selectedObject) {
+                if (pinching) {
+                    // Mover objeto a la posición del cursor (suavizado)
+                    selectedObject.position.lerp(cursor.position, 0.1);
+                    selectedObject.rotation.x += 0.01;
+                    selectedObject.rotation.y += 0.01;
+                } else {
+                    // Soltar
+                    selectedObject = null;
+                    cursor.material.color.setHex(0xffffff); // Cursor blanco
+                }
+            }
+            
+            isPinching = pinching;
+        }
+
+        // --- 4. INTEGRACIÓN CON MEDIAPIPE HANDS ---
+        const videoElement = document.getElementById('input_video');
+        
+        function onResults(results) {
+            document.getElementById('loading').style.display = 'none';
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+
+                // Obtener coordenadas de Dedo Índice (Punta) y Pulgar (Punta)
+                // Index 8: Index Finger Tip
+                // Index 4: Thumb Tip
+                const indexTip = landmarks[8];
+                const thumbTip = landmarks[4];
+
+                // Calcular distancia para detectar "Pinch" (Pinza)
+                const distance = Math.sqrt(
+                    Math.pow(indexTip.x - thumbTip.x, 2) +
+                    Math.pow(indexTip.y - thumbTip.y, 2)
+                );
+
+                // Umbral de pinza (ajustar según necesidad)
+                const pinchThreshold = 0.05; 
+                const isPinchingFrame = distance < pinchThreshold;
+
+                // Actualizar lógica 3D
+                updateInteraction(indexTip.x, indexTip.y, isPinchingFrame);
+            }
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7
+        });
+
+        hands.onResults(onResults);
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+        cameraUtils.start();
+
+        // --- 5. BUCLE DE RENDERIZADO ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // Animación ociosa de los widgets (flotar suavemente)
+            if(!selectedObject) {
+                const time = Date.now() * 0.001;
+                widgets.forEach((w, i) => {
+                    w.position.y += Math.sin(time + i) * 0.002;
+                });
+            }
+
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        // Ajuste de ventana
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+    </script>
+</body>
+</html>
